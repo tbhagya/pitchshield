@@ -1,0 +1,188 @@
+from ryu.base import app_manager
+from ryu.controller import ofp_event
+from ryu.controller.handler import CONFIG_DISPATCHER, MAIN_DISPATCHER, set_ev_cls
+from ryu.ofproto import ofproto_v1_3
+from ryu.lib.packet import packet, ethernet
+from ryu.lib import hub
+import time
+import numpy as np
+import pickle
+import os
+from collections import defaultdict
+import logging
+import warnings
+warnings.filterwarnings("ignore", message="X does not have valid feature names")
+
+LOG = logging.getLogger(__name__)
+
+class SDNController(app_manager.RyuApp):
+    OFP_VERSIONS = [ofproto_v1_3.OFP_VERSION]
+    
+    def __init__(self, *args, **kwargs):
+        super(SDNController, self).__init__(*args, **kwargs)
+        
+        self.datapaths = {}
+        self.mac_to_port = {}
+        self.flow_stats = defaultdict(lambda: {
+            'packets': 0,
+            'bytes': 0,
+            'start_time': time.time(),
+            'last_time': time.time()
+        })
+        self.blocked_hosts = {}
+        self.block_duration = 60
+        self.stats = {'packet_rate': 0, 'blocked_count': 0, 'attack_count': 0}
+        
+        self.model = None
+        self.scaler = None
+        self.expected_features = 0
+        self.load_model()
+        
+        self.monitor_thread = hub.spawn(self._monitor_loop)
+        LOG.info("SDN Controller Started")
+    
+    def load_model(self):
+        """Load trained ML model and check feature count"""
+        model_path = 'ml_models/trained/cic_model.pkl'
+        scaler_path = 'ml_models/trained/scaler.pkl'
+        
+        try:
+            if os.path.exists(model_path):
+                with open(model_path, 'rb') as f:
+                    self.model = pickle.load(f)
+                with open(scaler_path, 'rb') as f:
+                    self.scaler = pickle.load(f)
+                
+                # Get expected number of features from model
+                if hasattr(self.model, 'n_features_in_'):
+                    self.expected_features = self.model.n_features_in_
+                    LOG.info(f"Model loaded. Expected features: {self.expected_features}")
+                else:
+                    self.expected_features = 79  # Default for CIC-DDoS2019
+                    LOG.info(f"Model loaded. Assuming {self.expected_features} features")
+            else:
+                LOG.warning("Model not found. Using threshold-based detection only.")
+                self.model = None
+        except Exception as e:
+            LOG.error(f"Error loading model: {str(e)}")
+            self.model = None
+    
+    @set_ev_cls(ofp_event.EventOFPSwitchFeatures, CONFIG_DISPATCHER)
+    def switch_features_handler(self, ev):
+        datapath = ev.msg.datapath
+        self.datapaths[datapath.id] = datapath
+        parser = datapath.ofproto_parser
+        match = parser.OFPMatch()
+        actions = [parser.OFPActionOutput(datapath.ofproto.OFPP_CONTROLLER)]
+        self.add_flow(datapath, 0, match, actions)
+        LOG.info(f"Switch {datapath.id} connected")
+    
+    def add_flow(self, datapath, priority, match, actions):
+        parser = datapath.ofproto_parser
+        inst = [parser.OFPInstructionActions(datapath.ofproto.OFPIT_APPLY_ACTIONS, actions)]
+        mod = parser.OFPFlowMod(datapath=datapath, priority=priority, match=match, instructions=inst)
+        datapath.send_msg(mod)
+    
+    def extract_features(self, src_mac):
+        """Extract features matching model's expected input"""
+        stats = self.flow_stats[src_mac]
+        duration = time.time() - stats['start_time']
+        
+        # Create base features (6 basic features)
+        base_features = np.array([
+            stats['packets'],                                 # Total packets
+            stats['bytes'],                                   # Total bytes
+            duration,                                         # Flow duration
+            stats['packets'] / max(duration, 0.001),         # Packet rate
+            stats['bytes'] / max(stats['packets'], 1),       # Avg packet size
+            stats['bytes'] / max(duration, 0.001),           # Byte rate
+        ])
+        
+        # If model expects more features, pad with zeros
+        if self.expected_features > len(base_features):
+            features = np.zeros(self.expected_features)
+            features[:len(base_features)] = base_features
+        else:
+            features = base_features[:self.expected_features]
+        
+        return features.reshape(1, -1)
+    
+    @set_ev_cls(ofp_event.EventOFPPacketIn, MAIN_DISPATCHER)
+    def packet_in_handler(self, ev):
+        msg = ev.msg
+        datapath = msg.datapath
+        parser = datapath.ofproto_parser
+        in_port = msg.match['in_port']
+        
+        pkt = packet.Packet(msg.data)
+        eth = pkt.get_protocols(ethernet.ethernet)[0]
+        src = eth.src
+        dst = eth.dst
+        dpid = datapath.id
+        
+        self.mac_to_port.setdefault(dpid, {})
+        self.mac_to_port[dpid][src] = in_port
+        
+        stats = self.flow_stats[src]
+        stats['packets'] += 1
+        stats['bytes'] += len(msg.data)
+        stats['last_time'] = time.time()
+        
+        # Check if source is blocked
+        if src in self.blocked_hosts:
+            if time.time() < self.blocked_hosts[src]:
+                return  # Still blocked
+            else:
+                del self.blocked_hosts[src]  # Block expired
+                LOG.info(f"Unblocked {src}")
+        
+        # ML-based detection
+        if self.model and stats['packets'] > 10:
+            try:
+                features = self.extract_features(src)
+                features_scaled = self.scaler.transform(features)
+                prediction = self.model.predict(features_scaled)[0]
+                
+                if prediction == 1:  # Attack detected
+                    LOG.warning(f"ATTACK DETECTED from {src}")
+                    self.blocked_hosts[src] = time.time() + self.block_duration
+                    self.stats['blocked_count'] += 1
+                    self.stats['attack_count'] += 1
+                    return
+            except Exception as e:
+                LOG.debug(f"ML prediction error: {str(e)}")
+        
+        # Simple threshold-based detection (fallback)
+        elif stats['packets'] > 200:
+            LOG.warning(f"HIGH TRAFFIC from {src} - BLOCKING")
+            self.blocked_hosts[src] = time.time() + self.block_duration
+            return
+        
+        # Normal forwarding
+        out_port = self.mac_to_port[dpid].get(dst, datapath.ofproto.OFPP_FLOOD)
+        actions = [parser.OFPActionOutput(out_port)]
+        
+        if out_port != datapath.ofproto.OFPP_FLOOD:
+            match = parser.OFPMatch(in_port=in_port, eth_dst=dst)
+            self.add_flow(datapath, 1, match, actions)
+        
+        out = parser.OFPPacketOut(datapath=datapath, buffer_id=msg.buffer_id,
+                                  in_port=in_port, actions=actions, data=msg.data)
+        datapath.send_msg(out)
+    
+    def _monitor_loop(self):
+        """Background monitoring and cleanup"""
+        while True:
+            hub.sleep(10)
+            now = time.time()
+            
+            # Clean up old flow stats
+            expired = []
+            for src, stats in self.flow_stats.items():
+                if now - stats['last_time'] > 300:  # 5 minutes idle
+                    expired.append(src)
+            
+            for src in expired:
+                del self.flow_stats[src]
+            
+            LOG.debug(f"Status: {len(self.flow_stats)} active flows, {len(self.blocked_hosts)} blocked")
