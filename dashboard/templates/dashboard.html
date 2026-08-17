@@ -1,0 +1,219 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>AI-Driven SDN Smart Stadium Dashboard</title>
+
+<script src="https://cdn.socket.io/4.5.0/socket.io.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+
+<style>
+body {
+    background:#f9f9f9;
+    color:#222;
+    font-family: 'Arial', sans-serif;
+    margin:0;
+    padding:20px;
+}
+
+.container {
+    max-width: 1300px;
+    margin: auto;
+}
+
+h1 {
+    text-align: center;
+    color: #1a73e8;
+    margin-bottom: 30px;
+}
+
+.stats {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 20px;
+}
+
+.card {
+    background: #ffffff;
+    padding: 20px;
+    border-radius: 12px;
+    text-align: center;
+    box-shadow: 0 2px 6px rgba(0,0,0,0.1);
+}
+
+.card-title {
+    font-size: 14px;
+    color: #666;
+}
+
+.card-value {
+    font-size: 28px;
+    font-weight: bold;
+    color: #1a73e8;
+    margin-top: 10px;
+}
+
+.attack-section {
+    display: flex;
+    gap: 20px;
+    margin-top: 40px;
+}
+
+.attack-table {
+    flex: 1;
+    background: #ffffff;
+    border-radius: 12px;
+    overflow: hidden;
+    box-shadow: 0 2px 6px rgba(0,0,0,0.1);
+}
+
+.attack-table table {
+    width: 100%;
+    border-collapse: collapse;
+}
+
+.attack-table th, .attack-table td {
+    padding: 12px 15px;
+    border-bottom: 1px solid #eee;
+}
+
+.attack-table th {
+    background: #f1f1f1;
+    text-align: left;
+}
+
+.badge {
+    background: #ff4d4d;
+    padding: 4px 10px;
+    border-radius: 20px;
+    font-size: 12px;
+    color: #fff;
+}
+
+.chart-box {
+    flex: 1;
+    background: #ffffff;
+    padding: 20px;
+    border-radius: 12px;
+    box-shadow: 0 2px 6px rgba(0,0,0,0.1);
+}
+</style>
+</head>
+
+<body>
+
+<div class="container">
+
+<h1>AI-Driven SDN Smart Stadium Dashboard</h1>
+
+<!-- STATISTICS CARDS -->
+<div class="stats">
+    <div class="card">
+        <div class="card-title">Packet Rate</div>
+        <div class="card-value" id="packetRate">0</div>
+    </div>
+
+    <div class="card">
+        <div class="card-title">Active Attacks</div>
+        <div class="card-value" id="activeAttacks">0</div>
+    </div>
+
+    <div class="card">
+        <div class="card-title">Blocked Hosts</div>
+        <div class="card-value" id="blockedHosts">0</div>
+    </div>
+
+    <div class="card">
+        <div class="card-title">CPU Usage</div>
+        <div class="card-value" id="cpuUsage">0%</div>
+    </div>
+</div>
+
+<!-- ATTACKS AND CHART -->
+<div class="attack-section">
+
+    <div class="attack-table">
+        <h2 style="padding:15px 20px; margin:0;">Recent Attack Activity</h2>
+        <table>
+            <thead>
+                <tr>
+                    <th>Time</th>
+                    <th>Attack Type</th>
+                    <th>Source IP</th>
+                    <th>Confidence</th>
+                </tr>
+            </thead>
+            <tbody id="attackTable"></tbody>
+        </table>
+    </div>
+
+    <div class="chart-box">
+        <canvas id="trafficChart"></canvas>
+    </div>
+
+</div>
+
+<script>
+const socket = io()
+const ctx = document.getElementById('trafficChart').getContext('2d')
+let trafficData = []
+
+const trafficChart = new Chart(ctx,{
+    type:'line',
+    data:{
+        labels:[],
+        datasets:[{
+            label:'Network Traffic',
+            data:[],
+            borderColor:'#1a73e8',
+            backgroundColor: 'rgba(26, 115, 232, 0.1)',
+            fill:true,
+            tension:0.3
+        }]
+    },
+    options:{
+        responsive:true,
+        plugins:{ legend:{display:true} },
+        scales:{
+            x:{ title:{ display:true, text:'Time (s)' } },
+            y:{ title:{ display:true, text:'Packets/sec' }, beginAtZero:true }
+        }
+    }
+})
+
+socket.on('update', data => {
+    // Update cards
+    document.getElementById('packetRate').innerText = data.packet_rate
+    document.getElementById('activeAttacks').innerText = data.active_attacks
+    document.getElementById('blockedHosts').innerText = data.blocked_hosts
+    document.getElementById('cpuUsage').innerText = data.cpu_usage + "%"
+
+    // Update traffic chart
+    trafficData.push(data.packet_rate)
+    if(trafficData.length > 20) trafficData.shift()
+    trafficChart.data.labels = trafficData.map((v,i)=> i+"s")
+    trafficChart.data.datasets[0].data = trafficData
+    trafficChart.update()
+
+    // Update attack table
+    fetch('/api/attacks')
+    .then(res => res.json())
+    .then(attacks => {
+        let html = ""
+        attacks.forEach(a => {
+            html += `
+            <tr>
+                <td>${a.time}</td>
+                <td><span class="badge">${a.type}</span></td>
+                <td>${a.src}</td>
+                <td>${(a.confidence*100).toFixed(1)}%</td>
+            </tr>
+            `
+        })
+        document.getElementById("attackTable").innerHTML = html
+    })
+})
+</script>
+
+</body>
+</html>
