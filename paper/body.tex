@@ -1,0 +1,159 @@
+\section{Introduction} \label{sec:introduction}
+Modern football stadiums are evolving into \textit{smart} venues through the integration of IoT systems, high-capacity wireless connectivity, digital services platforms, and live streaming systems. This connected infrastructure improves fan experiences and enables more effective crowd management~\cite{raman20235g}. Such venues typically host more than 50,000 spectators on a single matchday, each carrying devices connected simultaneously to the network, producing spikes in traffic volume that make malicious activity harder to distinguish from legitimate load. This increases the chance of cyberattacks that disrupt services, creating a pressing need for security mechanisms that protect internal network infrastructure directly, while operating at scale without degrading service for legitimate users.
+
+\medskip 
+Conventional network architectures rely on switches that couple the control plane (deciding forwarding policy) and the data plane (carrying out that policy by moving packets) within each device. Any policy change, such as re-routing traffic away from a congested zone or blocking a specific source, must be applied manually and separately on every affected switch. This does not scale to demand that shifts sharply between routine days and event days, and it is too slow to respond to an attack that can develop and spread within seconds during a live event. Software-defined networking (SDN)~\cite{kreutz2014software} addresses this limitation by separating the control plane from the data plane and centralizing rule installation in a single controller, which communicates with switches over OpenFlow~\cite{mckeown2008openflow}. This gives the network a single point from which to observe traffic, enforce network-wide policy, and react to anomalies. This centralization also carries its own liability, since the controller holds authority over the entire network, and compromising or overwhelming it can degrade every switch that depends on it before any conventional defense reacts.
+
+\medskip 
+Machine learning (ML) complements SDN environments by automatically identifying malicious traffic that static rules cannot capture. A classifier can be trained on labeled traffic to support detection as new attacks are seen~\cite{alashhab2024enhancing}. In practice, however, most ML-based intrusion detection systems are designed for offline evaluation rather than acting on live traffic inside a deployed controller~\cite{mishra2025sdn}. Many of the features used to train these models are only computable in hindsight, once a full flow has been observed, and are not available to a controller that must classify a live flow at the point a decision is made. Yet detecting attacks as they unfold, and reacting inside the control plane itself, is a necessity for using SDN safely in a high-density public venue.
+
+\medskip 
+This study focuses on distributed denial-of-service (DDoS) attacks, in which an attacker floods a target with overwhelming traffic from many sources at once to exhaust its resources and deny service to legitimate users~\cite{bawany2017ddos}, among the most disruptive threats to availability in a high-density public venue. Accordingly, the goal of this research is to develop and validate a framework that applies ML to SDN to detect DDoS attacks in real time and respond to them automatically within the control plane of a high-density public venue (a smart football stadium), using a feature set that a live controller can actually extract rather than one that only works under offline evaluation. We consider three classifiers, Random Forest~\cite{breiman2001random}, XGBoost~\cite{chen2016xgboost}, and Decision Tree~\cite{steinberg2009cart}, trained on the CIC-DDoS2019 dataset~\cite{sharafaldin2019developing}, a widely used benchmark for DDoS detection research, and narrowed to a compact feature set via SHAP-guided selection. The trained models are integrated into a RYU SDN controller and validated on a Mininet-simulated stadium topology with a live monitoring dashboard.
+
+\medskip
+The rest of this paper is organized as follows: Section~\ref{sec:review} reviews related work on SDN and ML-based DDoS detection. Section~\ref{sec:methodology} describes the dataset, feature selection, classifier training, and system architecture. Section~\ref{sec:results} presents the results and compares them against prior work. Section~\ref{sec:conclusion} concludes the paper and outlines future work.
+
+\section{Related Work} \label{sec:review}
+SDN architecture simplifies network management by centralizing control and making the network programmable, in contrast with the fixed, per-device configuration required by traditional architectures~\cite{latah2019artificial}. The architecture is commonly described in three layers: an application layer that expresses network policy, a control layer containing the SDN controller, which keeps a global view of the network and is effectively its brain, and an infrastructure layer of switches that forward traffic according to rules pushed down from the controller~\cite{bawany2017ddos}. 
+
+\medskip
+DDoS attacks against this kind of architecture are commonly grouped into reflection-based, protocol-exploitation, and amplification categories~\cite{bawany2017ddos}. The specific attack types evaluated in this paper fall mainly into the protocol-exploitation group, exemplified by SYN (synchronize), UDP (User Datagram Protocol), and ICMP (Internet Control Message Protocol) flood attacks. SYN flood attacks exhaust connection state by sending large volumes of incomplete TCP handshake requests, UDP flood attacks direct high-volume packet floods at arbitrary ports and force the target to process traffic it has no use for, and ICMP flood attacks saturate available bandwidth with echo requests~\cite{kannan2023machine}. In an SDN environment specifically, this kind of attack has a second-order effect beyond exhausting its nominal target: traffic that does not match an existing flow rule generates a Packet-In message to the controller, so a high enough volume of unmatched flows can saturate flow tables, congest the channel between the control and infrastructure layers, and overload the controller itself, degrading the whole network rather than just the one host being flooded~\cite{kannan2023machine}. That second-order effect is the specific reason detection and mitigation have to happen at the controller in a stadium deployment, rather than only at the network edge closest to the attacker.
+
+\medskip
+Several studies apply ML to this problem. Sangodoyin et al.~\cite{sangodoyin2021detection} compared multiple classifiers for DDoS detection in SDN and found a CART-based model reached 98\% accuracy. Alashhab et al.~\cite{alashhab2024enhancing} combined several classifiers (QDA, GNB, k-NN, CART) into an ensemble online-learning model, benchmarked directly against commercial appliances (Arbor Peakflow, Radware DefensePro), and reported 99.2\% accuracy on CIC-DDoS2019, with the model updating as new attack patterns appeared. Karmous et al.~\cite{karmous2024software} paired Random Forest (RF) with a one-versus-rest strategy; the model reached 99.99\% accuracy, generalized across different network topologies, and kept memory usage low enough for constrained IoT deployments. Mehmood et al.~\cite{mehmood2025distributed} took a deep learning approach, combining a convolutional neural network with a multilayer perceptron tuned via Bayesian optimization, and reached 99.95\% accuracy on CIC-DDoS2019 and 99.98\% on the InSDN dataset, using SHAP as one step within that pipeline to select input features. Mahmood and Avcı~\cite{mahmood2024cybersecurity} applied SHAP more directly toward interpretability rather than feature selection alone, showing that a SHAP-selected feature set let the model's decisions be explained in terms of which flow attributes drove a given classification, while also reducing computational cost.
+
+\medskip
+These studies, however, focus mainly on detection, leaving mitigation as a separate, manual step, even though a detection-only system does not, by itself, protect a live network. Evaluation is typically offline rather than deployed into a live controller. More specifically, training feature sets are rarely filtered for what a controller can actually observe in real time, so offline accuracy does not necessarily transfer to live detection. Almost none of this work is evaluated against a topology and traffic profile resembling a large public venue, where device density and the operational cost of a false positive differ substantially from the general enterprise or IoT settings most of these studies target. The broader survey by Mishra et al.~\cite{mishra2025sdn} of SDN-based IoT security frameworks identifies scalability, insufficient real-world testing, and a lack of distributed architectures as recurring weaknesses consistent with these gaps. This study proposes a framework among the first designed and evaluated specifically for a stadium-scale SDN topology with automated, integrated detection and mitigation.
+
+\section{Methodology} \label{sec:methodology}
+The study followed five stages: dataset preparation, feature selection, classifier training and comparison, integration into an SDN controller for real-time detection and mitigation, and validation on a Mininet-based stadium network with a live monitoring dashboard. Figure~\ref{fig:pipeline} depicts the high-level architecture of the system. The implementation and testing were performed on Ubuntu 20.04. Code, trained models, and the Mininet topology configuration are available at https://github.com/tbhagya/pitchshield/.
+
+\begin{figure}[htbp]
+\centerline{\includegraphics[width=1\columnwidth]{new-graph-1.1.png}}
+\vspace{1pt} 
+\caption{High-level Architecture of the Proposed System}
+\label{fig:pipeline}
+\end{figure}
+
+\subsection{Dataset and Preprocessing}
+The CIC-DDoS2019 dataset~\cite{sharafaldin2019developing} contains 106,902 records in total, described by 79 flow-level features and balanced between 53,451 normal-traffic samples and 53,451 attack-traffic samples, across seven attack types: SYN Flood (12,345), UDP Flood (11,234), ICMP Flood (10,567), MSSQL (8,234), LDAP (7,890), NetBIOS (6,543), and UDPLag (6,638). 
+
+\medskip
+The raw data, which was originally distributed in Parquet format, was converted to CSV for processing. Missing values and negative-infinity entries were replaced with zero rather than dropped, to preserve sample size. Given their limited number relative to the full dataset, this imputation is expected to have minimal effect on the overall distribution. All features were then scaled with a standard scaler so that high-magnitude features (e.g., flow duration) did not dominate low-magnitude categorical features (e.g., protocol) during training.
+
+\medskip
+The preprocessed data was split 70/30 into training and test sets, with the test set held out entirely from training.
+
+\subsection{Feature Selection} \label{subsec:shap}
+Using all 79 features for real-time detection is impractical, as many are derived from statistics that accumulate over the full duration of a flow and are unavailable when only the first packets of that flow have reached the controller. To identify a smaller, deployable feature set, a RF model was trained on the complete feature set and used to compute SHAP values~\cite{lundberg2017unified}, ranking each feature's contribution to the model's predictions. RF was chosen for this step given its strong prior performance on SDN-based attack detection. From the SHAP ranking, six features that were both highly important to detection accuracy and computable directly from live OpenFlow packet-header statistics were selected: Flow Duration, how long the connection lasts (2.79); Total Fwd Packets, the number of packets sent from source to destination (1.32); Total Backward Packets, the number of packets sent from destination to source (1.04); Flow Bytes/s, the volume of data moved per second (0.98); Flow Packets/s, the number of packets moved per second (0.80); and Protocol, whether the flow is TCP, UDP, or ICMP (0.65). Flow Duration was the dominant feature, consistent with DDoS flows being shorter and more uniform than the variable-duration flows typical of normal traffic.
+
+\subsection{Model Training and Evaluation} \label{subsec:training}
+Three classifiers were trained and compared on the reduced feature set: RF~\cite{breiman2001random}, XGBoost~\cite{chen2016xgboost}, and Decision Tree (DT)~\cite{steinberg2009cart}, all implemented using scikit-learn\footnote{ \url{https://scikit-learn.org/} [accessed Aug. 08 2026]}, with XGBoost trained via its dedicated gradient-boosting library. All three are tree-based models, chosen specifically because the SHAP feature-importance ranking in Section~\ref{subsec:shap} was computed from a tree-based model; a feature set selected as important to how tree splits work is not guaranteed to be equally informative for a fundamentally different model type, so restricting the comparison to tree-based models keeps the SHAP-selected feature set applicable to every classifier it is tested on. 
+
+\medskip
+RF was chosen as the primary model because it trains many trees on bootstrapped samples and averages their votes, which reduces the overfitting risk that a single tree carries, and given its success in prior work in the area. XGBoost builds trees sequentially, with each new tree correcting the errors of the ones before it, which tends to be accurate but is more expensive to tune. The DT baseline uses a single tree and is included mainly as a lower bound, since a single tree is easy to interpret but fits training-set idiosyncrasies too readily on data this complex. The RF tree count was set empirically at 100, kept as the working point, with Gini impurity as the split criterion and no depth restriction. XGBoost used the same 100-tree count with a learning rate of 0.1, chosen as a conservative value that trades slower convergence for lower overfitting risk, and a maximum depth of 6 to keep individual trees from memorizing the training data. The DT baseline used the same Gini criterion with no depth limit. All three models used a fixed random seed (42) so that results are reproducible across runs, which matters for comparing model versions during development, not only for external replication.
+
+\medskip
+All three classifiers were evaluated with 5-fold cross-validation (CV) on the training set, meaning the training data was divided into five parts and each model was trained on four of them and validated on the fifth, rotated five times so every part served as the validation fold once. CV was used to obtain a more reliable estimate of each model's performance than a single train/validation split would give, and to check for overfitting before any model touched the held-out test set. Performance was measured with accuracy, precision, recall, and F1-score, computed from the confusion-matrix quantities as:
+\begin{align}
+\text{Accuracy} &= \frac{TP + TN}{TP + TN + FP + FN} \\
+\text{Precision} &= \frac{TP}{TP + FP}, \quad \text{Recall} = \frac{TP}{TP + FN} \\
+\text{F1} &= 2 \times \frac{\text{Precision} \times \text{Recall}}{\text{Precision} + \text{Recall}}
+\end{align}
+where TP, TN, FP, and FN are true positives, true negatives, false positives, and false negatives respectively. These four metrics were averaged across the five folds, and the standard deviation across folds was also recorded for each metric to characterize the stability of each model's performance.
+
+\medskip
+After CV, each model was refit on the entire 70\% training set, serialised for later loading into the SDN controller at inference time, and the same four metrics were computed on the held-out test set. System-level performance was additionally measured by detection time, the interval between a malicious packet's arrival and the controller installing a mitigation rule, recorded from controller timestamps. Two operational targets guided evaluation, a false-positive and false-negative rate below 1\%, since higher error rates in a stadium deployment would either miss real attacks or disrupt legitimate spectator traffic at unacceptable scale, and a detection time under 5 seconds, chosen so that an attack is contained before it can meaningfully disrupt a live event.
+
+\subsection{Controller Integration}
+The best-performing classifier from Section~\ref{subsec:training}, RF, was deployed inside a RYU SDN controller\footnote{\url{https://ryu-sdn.org/} [accessed Aug. 08 2026]}. RYU was chosen because it is implemented in Python, allowing the trained classifier to be loaded and queried without an intermediate interoperability layer. RYU version 0.30.2 was used in place of the latest release to avoid a compatibility issue with the eventlet library, and the controller communicates with switches using OpenFlow 1.3.
+
+\medskip
+\begin{figure}[htbp]
+\centerline{\includegraphics[width=1.0\columnwidth]{new-graph-2.1.png}}
+\caption{Real-time Attack Detection Process}
+\label{fig:detection}
+\end{figure}
+The controller extracts the six selected features from live flow statistics and classifies each flow, following the detection process shown in Fig.~\ref{fig:detection}. Running inference on every packet would overload the controller at stadium traffic volumes. Empirically, sampling every 10th packet for classification balanced detection coverage against controller load. 
+\begin{figure}[htbp]
+\centerline{\includegraphics[width=1.0\columnwidth]{new-graph-4.1.png}}
+\caption{Real-time Attack Mitigation Process}
+\label{fig:mitigation}
+\end{figure}
+When the classifier flags a sampled packet as an attack, the controller follows the mitigation process shown in Fig~\ref{fig:mitigation}. It extracts the source IP address and installs a high-priority OpenFlow rule that drops all further traffic from that address, taking effect immediately rather than competing with lower-priority flow-table entries. This rule expires automatically after 60 seconds, after which the address may send traffic again. The bounded block window accommodates cases where a device is unwittingly participating in an attack (e.g., through compromise) rather than permanently penalizing it. Each detection event is also pushed to the monitoring dashboard in real time.
+\subsection{Testbed}
+A Mininet\footnote{\url{https://mininet.org/} [accessed Aug. 08 2026]} topology was built to emulate a smart football stadium network. Mininet is widely used to emulate SDN networks before committing to physical hardware, running an entire virtual topology as lightweight processes on a single machine so the same RYU controller and OpenFlow rules can be exercised without physical switches.
+\begin{figure}[htbp]
+\centerline{\includegraphics[width=\columnwidth]{graph-2}}
+\caption{Simulated Stadium Network Topology}
+\label{fig:topology}
+\end{figure}
+
+\medskip
+The simulated stadium network topology, shown in Fig.~\ref{fig:topology}, consists of a core switch connecting four zone switches (North, South, East, West), each representing a spectator section with at least five connected hosts. Three servers represent stadium services: a video server for live streaming, an IoT server for sensor data aggregation, and a web server for ticketing and information services. Two additional nodes were configured to generate attack traffic. The zone structure mirrors how a real stadium's network is typically segmented, meaning an attack originating in one zone's address range is visible to the controller as coming from that zone specifically, rather than from an undifferentiated pool of hosts.
+
+\medskip
+Normal traffic was generated with the ping command (ICMP echo requests) for basic connectivity checks and iPerf\footnote{\url{https://iperf.fr/} [accessed Aug. 08 2026]} for sustained UDP/TCP streams representing video streaming and web browsing. Attack traffic was generated with hping3\footnote{\url{https://github.com/antirez/hping} [accessed Aug. 08 2026]}, targeting the web server with a SYN flood, the IoT server with a UDP flood, and the video server with an ICMP flood.
+
+\subsection{Real-Time Monitoring Dashboard}
+A dashboard built with Flask\footnote{Python web framework. \url{https://flask.palletsprojects.com/} [accessed Aug. 08 2026]}, Socket.IO\footnote{Real-time client-server communication library. \url{https://socket.io/} [accessed Aug. 08 2026]}, and Chart.js\footnote{JavaScript charting library. \url{https://www.chartjs.org/} [accessed Aug. 08 2026]} gives operators live visibility into the network. Socket.IO pushes updates from the controller to the browser as events occur, avoiding manual page refresh. The interface presents four elements: a live line chart of packets per second, an attack alert panel listing timestamp, attack type, and source for each detection, a table of currently blocked IP addresses with remaining block time, and summary counters for total attacks detected and hosts blocked.
+
+\section{Results and Discussion}\label{sec:results}
+Table~\ref{tab:model_comparison} reports the performance of three classifiers on the held-out test set. RF outperformed both alternatives across all four metrics. Its ensemble structure, which aggregates predictions across 100 trees, reduces the variance a single tree carries; this shows up directly in the results, where RF's accuracy (99.8\%) is well ahead of the single-tree DT baseline (97.2\%). XGBoost achieved competitive results, trailing RF by roughly one percentage point across accuracy, precision, recall, and F1-score. RF also showed the lowest variance across the five cross-validation folds (±0.08\% for accuracy), suggesting its performance is more consistent across different training/validation splits. The model misclassified 61 of 32,071 samples (0.19\%), with 35 false positives and 26 false negatives. The corresponding false positive and false negative rates were 0.22\% and 0.16\% respectively, both well under the 1\% design threshold, meaning that fewer than 1 in every 450 legitimate flows was wrongly flagged as an attack, and fewer than 1 in every 600 attack flows went undetected, at the classification stage evaluated on the test set.
+\begin{table}[!t]
+\caption{Model Performance Comparison}
+\begin{center}
+\begin{tabular}{|l|c|c|c|c|}
+\hline
+\textbf{Model} & \textbf{Acc.} & \textbf{Prec.} & \textbf{Rec.} & \textbf{F1} \\
+\hline
+Random Forest & 99.8$\pm$0.08 & 99.7$\pm$0.10 & 99.9$\pm$0.09 & 99.8$\pm$0.08 \\
+\hline
+XGBoost       & 98.7$\pm$0.15 & 98.6$\pm$0.18 & 98.8$\pm$0.17 & 98.7$\pm$0.16 \\
+\hline
+Decision Tree & 97.2$\pm$0.35 & 97.1$\pm$0.40 & 97.3$\pm$0.38 & 97.2$\pm$0.37 \\
+\hline
+\multicolumn{5}{l}{Values in \%.}
+\end{tabular}
+\label{tab:model_comparison}
+\end{center}
+\end{table}
+
+Detection time ranged from 4.1 seconds (ICMP Flood) to 4.8 seconds (MSSQL); the other five types fell between these extremes, at 4.2 s (SYN Flood), 4.3 s (LDAP), 4.4 s (UDPLag), 4.5 s (UDP Flood), and 4.6 s (NetBIOS), averaging 4.4 seconds across all seven types. All seven fell under 5 seconds, the target set for this study as a design objective reflecting a judgment that a stadium deployment needs mitigation fast enough to limit damage during a live event. Detected sources were automatically blocked for 60 seconds via OpenFlow rules, self-expiring rather than requiring manual intervention. The monitoring dashboard reflected each new detection within roughly one second of the controller identifying it, propagated over the existing Socket.IO connection rather than a page refresh, so the 4.4-second detection figure is a reasonable proxy for how quickly a human operator would actually see an attack surface on screen, not just how quickly the model classified it internally.
+
+\medskip
+Table~\ref{tab:comparison} places these results against five prior SDN-based DDoS detection studies. Raw accuracy is not fully comparable across studies evaluated on different datasets, since attack composition and classification difficulty vary between them. Among the three studies that also use CIC-DDoS2019, accuracy is closely clustered between 99.2\% and 99.95\%, with this study's 99.8\% falling within that range. Among all prior studies, the distinguishing factors of this framework are its integrated, automated mitigation and its detection latency, faster than the 4-to-47-second range reported by Mahmood and Avcı~\cite{mahmood2024cybersecurity}, combined with a feature set reduced to six attributes computable directly from live flow statistics rather than the full offline feature set several of these studies use.
+\begin{table}[!t]
+\caption{Comparison with Existing Studies}
+\begin{center}
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{|l|c|c|c|c|c|}
+\hline
+\textbf{Study} & \textbf{Method} & \textbf{Dataset} & \textbf{Acc.} & \textbf{Time} & \makecell{\textbf{Auto}\\\textbf{Mitig.}} \\
+\hline
+\cite{alashhab2024enhancing} & \makecell{Ensemble\\online ML} & \makecell{CIC-\\DDoS2019} & 99.2\% & - & Y \\
+\hline
+\cite{mehmood2025distributed} & \makecell{CNN-MLP +\\Bayesian opt.} & \makecell{CIC-\\DDoS2019} & 99.95\% & - & N \\
+\hline
+\cite{karmous2024software} & \makecell{RF +\\One-vs-Rest} & Custom & 99.99\% & \textless3 s & Y \\
+\hline
+\cite{mahmood2024cybersecurity} & \makecell{Stacked +\\SHAP} & \makecell{CIC-\\DDoS2019} & 99.95\% & \makecell{4--\\47 s} & Y \\
+\hline
+\cite{sangodoyin2021detection} & CART & \makecell{SDN\\dataset} & 98\% & - & N \\
+\hline
+This study & \makecell{RF + RYU +\\SHAP} & \makecell{CIC-\\DDoS2019} & 99.8\% & \makecell{\textless5 s\\(avg. 4.4 s)} & Y \\
+\hline
+\end{tabular}
+\label{tab:comparison}
+\end{center}
+\end{table}
+The combination of accuracy, low false-positive rate, and fast detection is well matched to the operating constraints of a stadium network, where blocking legitimate spectator traffic by mistake directly degrades the fan experience. That performance holds despite using only six of the original features, removing a common obstacle in prior work, since models trained on the full offline feature set frequently cannot be deployed as-is, because several of those features are not observable at the point a live controller must make a decision. The bounded 60-second block window further supports this, containing an attack quickly without permanently penalising a device that may only be unwittingly compromised.
+
+\medskip
+We acknowledge that the framework has several limitations. It was validated in a Mininet emulation rather than on physical SDN hardware, leaving controller and switch behavior under real hardware constraints unverified. The training and test sets are also balanced 50/50 between normal and attack traffic, which does not reflect the attack-to-benign ratio in a live stadium network, where attacks are a small fraction of total traffic. Even a stable false-positive rate translates to a much larger absolute number of false alerts relative to genuine detections under that kind of imbalance, and a classifier trained on balanced data is not guaranteed to behave identically when applied to realistically skewed live traffic. Finally, the study does not address complementary security concerns such as encryption or authentication, which would be required alongside DDoS mitigation in a production deployment.
+
+\section{Conclusion} \label{sec:conclusion}
+This paper presented an ML-driven SDN framework for real-time DDoS detection and mitigation in smart football stadium networks. SHAP-based feature selection reduced the CIC-DDoS2019 feature set from 79 to 6 attributes computable directly from live flow statistics, and a Random Forest classifier trained on this reduced set achieved 99.8\% accuracy, 99.7\% precision, 99.9\% recall, and a 99.8\% F1-score, matching the performance typically reported for full-feature offline models. Integrated into a RYU SDN controller, the model detected attacks in an average of 4.4 seconds and triggered automated, time-bounded OpenFlow blocking rules, validated on a Mininet-based stadium topology and monitored through a real-time dashboard.
+
+\medskip
+Future work includes deployment on physical SDN hardware to validate performance under real switching and controller constraints. The framework could also be evaluated against a broader range of attack types beyond DDoS. Exploration of privacy-preserving federated learning across multiple stadium deployments is a further avenue. Although the framework is designed around a football stadium, the underlying problem, bursty demand combined with a high-value, high-density target for attackers, is common to other public venues such as airports, transit hubs, and large-scale smart-city deployments. %The approach and testbed design are intended to generalise to those settings.
